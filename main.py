@@ -1,4 +1,4 @@
-"""cbBTC dip-buying replay bot."""
+"""Deterministic cbBTC dip-buy mean-reversion strategy for bars replay."""
 import os
 import sys
 
@@ -13,78 +13,97 @@ HOLD = 100
 CHUNKS = 5
 MAX_SLIPPAGE_BPS = 100
 BUY_PCT = 60
+SYMBOL = "CBBTC"
 
 
 class DipScalper:
     def __init__(self):
-        self.history = []
+        self.closes = []
         self.entry_price = None
-        self.age = 0
-        self.chunks_left = 0
-        self.sequence = 0
+        self.position_age = 0
+        self.buys_remaining = 0
 
-    def _buy_order(self, state, cash):
-        amount = cash * BUY_PCT // 100
-        minimum = int(state.hello["fees"]["min_notional_quote_units"])
-        amount = min(cash, max(amount, minimum))
-        if amount < minimum or amount <= 0:
+    def minimum_notional(self, state):
+        return int(state.hello["fees"]["min_notional_quote_units"])
+
+    def buy_order(self, state):
+        # Keep each entry bounded so impact stays predictable on the next open.
+        minimum = self.minimum_notional(state)
+        spend = state.cash * BUY_PCT // 100
+        if spend < minimum:
+            spend = min(minimum, state.cash)
+        if spend < minimum:
             return None
-        self.sequence += 1
         return {
             "side": "buy",
-            "client_id": f"dip-buy-{self.sequence}",
-            "symbol": "CBBTC",
-            "notional_quote_units": amount,
+            "symbol": SYMBOL,
+            "notional_quote_units": spend,
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }
 
-    def _sell_order(self, state, holding):
-        self.sequence += 1
+    def sell_order(self, state, holding, close_position=False):
+        if close_position:
+            quantity = holding.qty
+        else:
+            minimum = self.minimum_notional(state)
+            value = state.value(SYMBOL, holding.qty)
+            if value <= minimum:
+                quantity = holding.qty
+            else:
+                quantity = holding.qty * minimum // value
+                while quantity < holding.qty and state.value(SYMBOL, quantity) < minimum:
+                    quantity += 1
+                if quantity >= holding.qty:
+                    quantity = holding.qty
         return {
             "side": "sell",
-            "client_id": f"dip-sell-{self.sequence}",
-            "symbol": "CBBTC",
-            "qty": holding.qty,
+            "symbol": SYMBOL,
+            "qty": quantity,
             "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }
 
     def on_batch(self, state, batch):
-        bar = next((item for item in batch["bars"] if item["symbol"] == "CBBTC"), None)
-        if bar is None:
+        if not batch["bars"]:
             return []
+        bar = batch["bars"][0]
         close = int(bar["c"])
-        self.history.append(close)
-        if len(self.history) > LOOKBACK + 1:
-            del self.history[0]
+        self.closes.append(close)
+        if len(self.closes) > LOOKBACK + 1:
+            self.closes.pop(0)
 
-        holding = state.positions.get("CBBTC")
-        if holding is not None and holding.qty > 0:
-            self.age += 1
-            change_bps = (close - self.entry_price) * 10000 // self.entry_price
-            if change_bps >= TAKE_BPS or change_bps <= -STOP_BPS or self.age >= HOLD:
-                self.entry_price = None
-                self.age = 0
-                self.chunks_left = 0
-                return [self._sell_order(state, holding)]
-            if self.chunks_left > 0:
-                order = self._buy_order(state, state.cash)
+        holding = state.positions.get(SYMBOL)
+        if holding is not None:
+            self.position_age += 1
+            change_bps = (close - self.entry_price) * 10_000 // self.entry_price
+            should_exit = (
+                change_bps >= TAKE_BPS
+                or change_bps <= -STOP_BPS
+                or self.position_age >= HOLD
+            )
+            if should_exit:
+                self.buys_remaining = 0
+                return [self.sell_order(state, holding)]
+            if self.buys_remaining:
+                order = self.buy_order(state)
                 if order is not None:
-                    self.chunks_left -= 1
+                    self.buys_remaining -= 1
                     return [order]
             return []
 
-        if len(self.history) == LOOKBACK + 1:
-            old = self.history[0]
-            drop_bps = (close - old) * 10000 // old
-            if drop_bps <= -TRIG_BPS:
-                order = self._buy_order(state, state.cash)
-                if order is not None:
-                    self.entry_price = close
-                    self.age = 0
-                    self.chunks_left = CHUNKS - 1
-                    return [order]
-        return []
+        self.buys_remaining = 0
+        if len(self.closes) < LOOKBACK + 1:
+            return []
+        earlier = self.closes[0]
+        drop_bps = (close - earlier) * 10_000 // earlier
+        if drop_bps > -TRIG_BPS:
+            return []
+        order = self.buy_order(state)
+        if order is None:
+            return []
+        self.entry_price = close
+        self.position_age = 0
+        self.buys_remaining = CHUNKS - 1
+        return [order]
 
 
-strategy = DipScalper()
-makefun_bars.run(strategy.on_batch)
+makefun_bars.run(DipScalper().on_batch)
